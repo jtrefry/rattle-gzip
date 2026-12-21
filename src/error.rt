@@ -1,0 +1,41 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Decode errors.
+
+use std::fmt;
+
+/// Why compressed data could not be decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The input ended before the stream did.
+    Truncated,
+    /// The stream breaks the DEFLATE or gzip format. The text says where.
+    Invalid(&'static str),
+    /// The output would pass the caller's limit.
+    TooLarge,
+    /// The gzip trailer's CRC-32 or length does not match the data.
+    Checksum,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Truncated => write!(f, "compressed data is truncated"),
+            Error::Invalid(why) => write!(f, "invalid compressed data: {why}"),
+            Error::TooLarge => write!(f, "decompressed data passes the limit"),
+            Error::Checksum => write!(f, "gzip checksum does not match"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_names_the_problem() {
+        assert_eq!(Error::Invalid("bad block type").to_string(), "invalid compressed data: bad block type");
+        assert_eq!(Error::TooLarge.to_string(), "decompressed data passes the limit");
+    }
+}

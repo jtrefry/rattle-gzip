@@ -1,0 +1,36 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! `gzip_cli [LEVEL]` compresses stdin to stdout as one gzip member.
+//! `gzip_cli -d` decompresses stdin, up to 1 GiB.
+
+#![dialect(Rust)]
+
+use std::env;
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let argument = env::args().nth(1).unwrap_or_default();
+    let mut input = Vec::new();
+    if io::stdin().read_to_end(&mut input).is_err() {
+        eprintln!("gzip_cli: cannot read stdin");
+        return ExitCode::FAILURE;
+    }
+    let output = if argument == "-d" {
+        match gzip::decompress(&input, 1 << 30) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("gzip_cli: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let level = argument.parse::<u8>().unwrap_or(9);
+        gzip::compress(&input, gzip::Compression::new(level))
+    };
+    if io::stdout().write_all(&output).is_err() {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}

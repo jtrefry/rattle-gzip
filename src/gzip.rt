@@ -1,0 +1,126 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! gzip members (RFC 1952).
+
+use crate::crc32::crc32;
+use crate::deflate::{deflate, Compression};
+use crate::error::Error;
+use crate::inflate::inflate_prefix;
+
+const MAGIC: [u8; 2] = [0x1F, 0x8B];
+const DEFLATE_METHOD: u8 = 8;
+const FHCRC: u8 = 0x02;
+const FEXTRA: u8 = 0x04;
+const FNAME: u8 = 0x08;
+const FCOMMENT: u8 = 0x10;
+const RESERVED: u8 = 0xE0;
+
+/// One gzip member of `data`, with no file name and a zero time stamp, so
+/// the same input always gives the same bytes.
+pub fn compress(data: &[u8], level: Compression) -> Vec<u8> {
+    let body = deflate(data, level);
+    let mut out = Vec::with_capacity(body.len() + 18);
+    out.extend_from_slice(&MAGIC);
+    out.push(DEFLATE_METHOD);
+    out.push(0);
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.push(match level.level() {
+        9 => 2,
+        1 => 4,
+        _ => 0,
+    });
+    // 255: unknown operating system.
+    out.push(255);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+    out.extend_from_slice(&((data.len() as u64 & 0xFFFF_FFFF) as u32).to_le_bytes());
+    out
+}
+
+/// Decode one gzip member, checking its CRC-32 and length. Fails with
+/// [`Error::TooLarge`] rather than produce more than `limit` bytes. Data after
+/// the member is an error.
+pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    if data.len() < 18 {
+        return Err(Error::Truncated);
+    }
+    if data[0..2] != MAGIC {
+        return Err(Error::Invalid("not gzip"));
+    }
+    if data[2] != DEFLATE_METHOD {
+        return Err(Error::Invalid("not deflate"));
+    }
+    let flags = data[3];
+    if flags & RESERVED != 0 {
+        return Err(Error::Invalid("reserved gzip flag"));
+    }
+    let mut at = 10;
+    if flags & FEXTRA != 0 {
+        let length = data.get(at..at + 2).ok_or(Error::Truncated)?;
+        at += 2 + usize::from(u16::from_le_bytes([length[0], length[1]]));
+    }
+    if flags & FNAME != 0 {
+        at = skip_text(data, at)?;
+    }
+    if flags & FCOMMENT != 0 {
+        at = skip_text(data, at)?;
+    }
+    if flags & FHCRC != 0 {
+        at += 2;
+    }
+    let body = data.get(at..).ok_or(Error::Truncated)?;
+    let (out, used) = inflate_prefix(body, limit)?;
+    let trailer = body.get(used..).ok_or(Error::Truncated)?;
+    if trailer.len() < 8 {
+        return Err(Error::Truncated);
+    }
+    if trailer.len() > 8 {
+        return Err(Error::Invalid("data after the gzip member"));
+    }
+    let crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+    let size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+    if crc != crc32(&out) || size != (out.len() as u64 & 0xFFFF_FFFF) as u32 {
+        return Err(Error::Checksum);
+    }
+    Ok(out)
+}
+
+fn skip_text(data: &[u8], at: usize) -> Result<usize, Error> {
+    let rest = data.get(at..).ok_or(Error::Truncated)?;
+    let end = rest.iter().position(|byte| *byte == 0).ok_or(Error::Truncated)?;
+    Ok(at + end + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_is_fixed_and_reproducible() {
+        let first = compress(b"hello", Compression::best());
+        assert_eq!(&first[..10], &[0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 2, 255]);
+        assert_eq!(first, compress(b"hello", Compression::best()));
+    }
+
+    #[test]
+    fn decompress_checks_the_trailer() {
+        let mut data = compress(b"hello hello hello", Compression::default());
+        assert_eq!(decompress(&data, 100).unwrap(), b"hello hello hello");
+        let at = data.len() - 5;
+        data[at] ^= 1;
+        assert_eq!(decompress(&data, 100), Err(Error::Checksum));
+    }
+
+    #[test]
+    fn decompress_refuses_junk_and_trailing_data() {
+        let data = compress(b"x", Compression::default());
+        let mut longer = data.clone();
+        longer.push(0);
+        assert_eq!(decompress(&longer, 10), Err(Error::Invalid("data after the gzip member")));
+        assert_eq!(decompress(&data[..data.len() - 1], 10), Err(Error::Truncated));
+        let mut wrong = data.clone();
+        wrong[0] = 0;
+        assert_eq!(decompress(&wrong, 10), Err(Error::Invalid("not gzip")));
+    }
+}

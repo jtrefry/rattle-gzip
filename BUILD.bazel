@@ -1,0 +1,28 @@
+# Copyright 2026 James Trefry
+# SPDX-License-Identifier: MIT
+
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "gzip",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "gzip_test",
+    size = "small",
+    crate = ":gzip",
+)
+
+# Reads stdin, writes stdout. `scripts/crosscheck.sh` uses it to check the
+# output against Python's zlib.
+rattle_binary(
+    name = "gzip_cli",
+    root = "tools/gzip_cli.rt",
+    srcs = ["tools/gzip_cli.rt"],
+    deps = [
+        ":gzip",
+        "@rattle//library/std",
+    ],
+)

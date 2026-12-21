@@ -1,0 +1,192 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Length-limited Huffman codes for the encoder.
+
+/// Code lengths for `freqs`, none longer than `limit`. Unused symbols get 0.
+///
+/// When fewer than two symbols are used, two symbols get length 1, so every
+/// decoder sees a complete code.
+pub fn code_lengths(freqs: &[u32], limit: u8) -> Vec<u8> {
+    let mut lengths = vec![0u8; freqs.len()];
+    let mut used: Vec<(u32, usize)> = Vec::new();
+    for (symbol, freq) in freqs.iter().enumerate() {
+        if *freq > 0 {
+            used.push((*freq, symbol));
+        }
+    }
+    if used.len() < 2 {
+        let first = used.first().map(|(_, symbol)| *symbol).unwrap_or(0);
+        let second = if first == 0 { 1 } else { 0 };
+        if let Some(slot) = lengths.get_mut(first) {
+            *slot = 1;
+        }
+        if let Some(slot) = lengths.get_mut(second) {
+            *slot = 1;
+        }
+        return lengths;
+    }
+    used.sort();
+    let count = used.len();
+
+    // Two-queue Huffman build. Nodes 0..count are leaves, in rising
+    // frequency order. Internal nodes follow, also in rising order.
+    let mut weight: Vec<u64> = used.iter().map(|(freq, _)| u64::from(*freq)).collect();
+    let mut parent: Vec<usize> = vec![0; count];
+    let mut next_leaf = 0;
+    let mut next_inner = count;
+    while weight.len() < 2 * count - 1 {
+        let mut pick = || {
+            let leaf_ready = next_leaf < count;
+            let inner_ready = next_inner < weight.len();
+            if leaf_ready && (!inner_ready || weight[next_leaf] <= weight[next_inner]) {
+                next_leaf += 1;
+                next_leaf - 1
+            } else {
+                next_inner += 1;
+                next_inner - 1
+            }
+        };
+        let left = pick();
+        let right = pick();
+        let node = weight.len();
+        weight.push(weight[left].saturating_add(weight[right]));
+        parent.push(0);
+        parent[left] = node;
+        parent[right] = node;
+    }
+
+    // Depths from the root, which is the last node.
+    let root = weight.len() - 1;
+    let mut depth = vec![0usize; weight.len()];
+    for node in (0..root).rev() {
+        depth[node] = depth[parent[node]] + 1;
+    }
+
+    // Count codes per length, folding any longer than the limit into it.
+    let limit = usize::from(limit);
+    let mut per_length = vec![0usize; limit + 1];
+    for node in 0..count {
+        let length = depth[node].min(limit);
+        per_length[length] += 1;
+    }
+    // Restore Kraft's equality: sum of 2^(limit - length) over codes must be
+    // 2^limit. Folding only adds weight, so remove it one unit at a time.
+    let full: u64 = 1u64 << limit;
+    let mut total: u64 = 0;
+    for length in 1..=limit {
+        total += (per_length[length] as u64) << (limit - length);
+    }
+    while total > full {
+        per_length[limit] -= 1;
+        for length in (1..limit).rev() {
+            if per_length[length] > 0 {
+                per_length[length] -= 1;
+                per_length[length + 1] += 2;
+                break;
+            }
+        }
+        total -= 1;
+    }
+
+    // The most frequent symbols get the shortest codes.
+    let mut next = count;
+    for length in 1..=limit {
+        for _ in 0..per_length[length] {
+            next -= 1;
+            lengths[used[next].1] = (length & 0xFF) as u8;
+        }
+    }
+    lengths
+}
+
+/// Canonical codes for `lengths`, bit-reversed so they can be written
+/// least significant bit first.
+pub fn codes(lengths: &[u8]) -> Vec<u16> {
+    let mut count = [0u32; 16];
+    for length in lengths {
+        count[usize::from(*length & 15)] += 1;
+    }
+    count[0] = 0;
+    let mut next = [0u32; 16];
+    let mut code = 0u32;
+    for bits in 1..16 {
+        code = (code + count[bits - 1]) << 1;
+        next[bits] = code;
+    }
+    let mut out = vec![0u16; lengths.len()];
+    for (symbol, length) in lengths.iter().enumerate() {
+        let length = usize::from(*length & 15);
+        if length == 0 {
+            continue;
+        }
+        let value = next[length];
+        next[length] += 1;
+        out[symbol] = reverse(value, length);
+    }
+    out
+}
+
+fn reverse(value: u32, bits: usize) -> u16 {
+    let mut out = 0u32;
+    let mut rest = value;
+    for _ in 0..bits {
+        out = (out << 1) | (rest & 1);
+        rest >>= 1;
+    }
+    (out & 0xFFFF) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kraft(lengths: &[u8], limit: u8) -> u64 {
+        lengths
+            .iter()
+            .filter(|length| **length > 0)
+            .map(|length| 1u64 << (limit - *length))
+            .sum()
+    }
+
+    #[test]
+    fn codes_are_complete_and_bounded() {
+        // Fibonacci frequencies force deep trees.
+        let mut freqs = vec![1u32, 1];
+        while freqs.len() < 40 {
+            let next = freqs[freqs.len() - 1] + freqs[freqs.len() - 2];
+            freqs.push(next);
+        }
+        for limit in [7u8, 15] {
+            let lengths = code_lengths(&freqs, limit);
+            assert!(lengths.iter().all(|length| *length >= 1 && *length <= limit));
+            assert_eq!(kraft(&lengths, limit), 1u64 << limit);
+        }
+    }
+
+    #[test]
+    fn frequent_symbols_get_short_codes() {
+        let lengths = code_lengths(&[100, 1, 1, 50, 0], 15);
+        assert_eq!(lengths[4], 0);
+        assert!(lengths[0] <= lengths[3]);
+        assert!(lengths[3] <= lengths[1]);
+        assert_eq!(kraft(&lengths, 15), 1 << 15);
+    }
+
+    #[test]
+    fn one_or_no_symbol_still_makes_a_complete_code() {
+        assert_eq!(code_lengths(&[0, 0, 7], 15), vec![1, 0, 1]);
+        assert_eq!(code_lengths(&[0, 0, 0], 15), vec![1, 1, 0]);
+    }
+
+    #[test]
+    fn canonical_codes_match_rfc_1951() {
+        // RFC 1951 section 3.2.2: lengths (3, 3, 3, 3, 3, 2, 4, 4).
+        let codes = codes(&[3, 3, 3, 3, 3, 2, 4, 4]);
+        let expected = [0b010, 0b011, 0b100, 0b101, 0b110, 0b00, 0b1110, 0b1111];
+        let lengths = [3, 3, 3, 3, 3, 2, 4, 4];
+        for symbol in 0..8 {
+            assert_eq!(codes[symbol], reverse(expected[symbol], lengths[symbol]));
+        }
+    }
+}
