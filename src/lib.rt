@@ -1,0 +1,27 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! gzip and raw DEFLATE compression for Rattle.
+//!
+//! [`compress`] writes a gzip member that browsers accept with
+//! `Content-Encoding: gzip`. [`decompress`] reads one back, with a size limit
+//! so a small input cannot expand without bound. Names follow `flate2`.
+
+#![dialect(Rust)]
+
+mod crc32;
+mod deflate;
+mod error;
+mod gzip;
+mod huffman;
+mod inflate;
+mod tables;
+
+pub use crc32::{crc32, Crc32};
+pub use deflate::{deflate, Compression};
+pub use error::Error;
+pub use gzip::{compress, decompress};
+pub use inflate::inflate;
+
+#[cfg(test)]
+mod tests;

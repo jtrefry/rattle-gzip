@@ -1,0 +1,305 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! DEFLATE decoder (RFC 1951) with an output limit.
+//!
+//! Decoding reads one bit at a time through canonical code counts, as zlib's
+//! `puff.c` does. It favors being plainly correct on untrusted input over
+//! speed: a server compresses often and decompresses rarely.
+
+use crate::error::Error;
+use crate::tables::{
+    fixed_distance_lengths, fixed_literal_lengths, DISTANCE_BASE, DISTANCE_EXTRA, END_OF_BLOCK,
+    LENGTH_BASE, LENGTH_EXTRA, LENGTH_ORDER,
+};
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    at: usize,
+    bits: u32,
+    count: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn bit(&mut self) -> Result<u32, Error> {
+        if self.count == 0 {
+            let byte = *self.data.get(self.at).ok_or(Error::Truncated)?;
+            self.at += 1;
+            self.bits = u32::from(byte);
+            self.count = 8;
+        }
+        let bit = self.bits & 1;
+        self.bits >>= 1;
+        self.count -= 1;
+        Ok(bit)
+    }
+
+    /// Read `count` bits, up to 16, least significant first.
+    fn bits(&mut self, count: u32) -> Result<u32, Error> {
+        let mut value = 0u32;
+        for shift in 0..count {
+            value |= self.bit()? << shift;
+        }
+        Ok(value)
+    }
+
+    fn align(&mut self) {
+        self.count = 0;
+    }
+
+    fn byte(&mut self) -> Result<u8, Error> {
+        let byte = *self.data.get(self.at).ok_or(Error::Truncated)?;
+        self.at += 1;
+        Ok(byte)
+    }
+}
+
+/// Which incomplete codes a table may be built from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// Every code must be complete.
+    Complete,
+    /// A code with one symbol may be incomplete, as RFC 1951 allows for a
+    /// block's literal or distance code.
+    SingleCode,
+    /// Any code may be incomplete. Only the fixed distance code is.
+    Fixed,
+}
+
+/// Canonical code tables: codes per length, then symbols in code order.
+struct Decoder {
+    count: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl Decoder {
+    /// Build from code lengths. An over-full code is an error, and so is an
+    /// incomplete one unless `fill` allows it.
+    fn new(lengths: &[u8], fill: Fill) -> Result<Decoder, Error> {
+        let mut count = [0u16; 16];
+        for length in lengths {
+            if *length > 15 {
+                return Err(Error::Invalid("code length over 15"));
+            }
+            count[usize::from(*length)] += 1;
+        }
+        let mut left: i32 = 1;
+        for bits in 1..16 {
+            left = left * 2 - i32::from(count[bits]);
+            if left < 0 {
+                return Err(Error::Invalid("over-full code"));
+            }
+        }
+        let used = lengths.len() - usize::from(count[0]);
+        let allowed = match fill {
+            Fill::Complete => false,
+            Fill::SingleCode => used <= 1,
+            Fill::Fixed => true,
+        };
+        if left > 0 && !allowed {
+            return Err(Error::Invalid("incomplete code"));
+        }
+        let mut offsets = [0usize; 16];
+        for bits in 1..15 {
+            offsets[bits + 1] = offsets[bits] + usize::from(count[bits]);
+        }
+        let mut symbols = vec![0u16; used];
+        for (symbol, length) in lengths.iter().enumerate() {
+            if *length != 0 {
+                let slot = &mut offsets[usize::from(*length)];
+                symbols[*slot] = (symbol & 0xFFFF) as u16;
+                *slot += 1;
+            }
+        }
+        count[0] = 0;
+        Ok(Decoder { count, symbols })
+    }
+
+    fn decode(&self, reader: &mut BitReader<'_>) -> Result<usize, Error> {
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        for bits in 1..16 {
+            code |= reader.bit()? as i32;
+            let count = i32::from(self.count[bits]);
+            if code - count < first {
+                let at = (index + (code - first)) as usize;
+                return self.symbols.get(at).map(|symbol| usize::from(*symbol)).ok_or(Error::Invalid("bad code"));
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        Err(Error::Invalid("bad code"))
+    }
+}
+
+/// Decode a raw DEFLATE stream. Fails with [`Error::TooLarge`] rather than
+/// produce more than `limit` bytes.
+pub fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let (out, _) = inflate_prefix(data, limit)?;
+    Ok(out)
+}
+
+/// Decode a DEFLATE stream at the start of `data`, and return the output and
+/// the number of input bytes it used.
+pub fn inflate_prefix(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize), Error> {
+    let mut reader = BitReader { data, at: 0, bits: 0, count: 0 };
+    let mut out = Vec::new();
+    loop {
+        let last = reader.bit()? == 1;
+        match reader.bits(2)? {
+            0 => stored(&mut reader, &mut out, limit)?,
+            1 => {
+                let literals = Decoder::new(&fixed_literal_lengths(), Fill::Complete)?;
+                let distances = Decoder::new(&fixed_distance_lengths(), Fill::Fixed)?;
+                codes(&mut reader, &mut out, limit, &literals, &distances)?;
+            }
+            2 => {
+                let (literals, distances) = dynamic_tables(&mut reader)?;
+                codes(&mut reader, &mut out, limit, &literals, &distances)?;
+            }
+            _ => return Err(Error::Invalid("reserved block type")),
+        }
+        if last {
+            return Ok((out, reader.at));
+        }
+    }
+}
+
+fn stored(reader: &mut BitReader<'_>, out: &mut Vec<u8>, limit: usize) -> Result<(), Error> {
+    reader.align();
+    let length = u16::from_le_bytes([reader.byte()?, reader.byte()?]);
+    let check = u16::from_le_bytes([reader.byte()?, reader.byte()?]);
+    if length != !check {
+        return Err(Error::Invalid("stored length check"));
+    }
+    let length = usize::from(length);
+    let end = reader.at.checked_add(length).ok_or(Error::Truncated)?;
+    let bytes = reader.data.get(reader.at..end).ok_or(Error::Truncated)?;
+    if out.len() + length > limit {
+        return Err(Error::TooLarge);
+    }
+    out.extend_from_slice(bytes);
+    reader.at = end;
+    Ok(())
+}
+
+fn dynamic_tables(reader: &mut BitReader<'_>) -> Result<(Decoder, Decoder), Error> {
+    let literal_count = reader.bits(5)? as usize + 257;
+    let distance_count = reader.bits(5)? as usize + 1;
+    let length_count = reader.bits(4)? as usize + 4;
+    if literal_count > 286 || distance_count > 30 {
+        return Err(Error::Invalid("too many codes"));
+    }
+    let mut length_lengths = [0u8; 19];
+    for index in 0..length_count {
+        length_lengths[LENGTH_ORDER[index]] = (reader.bits(3)? & 0x7) as u8;
+    }
+    let length_decoder = Decoder::new(&length_lengths, Fill::Complete)?;
+    let total = literal_count + distance_count;
+    let mut lengths = Vec::with_capacity(total);
+    while lengths.len() < total {
+        let symbol = length_decoder.decode(reader)?;
+        match symbol {
+            0..=15 => lengths.push((symbol & 0xF) as u8),
+            16 => {
+                let previous = *lengths.last().ok_or(Error::Invalid("repeat with no length"))?;
+                let repeat = 3 + reader.bits(2)? as usize;
+                lengths.extend(std::iter::repeat(previous).take(repeat));
+            }
+            17 => {
+                let repeat = 3 + reader.bits(3)? as usize;
+                lengths.extend(std::iter::repeat(0u8).take(repeat));
+            }
+            _ => {
+                let repeat = 11 + reader.bits(7)? as usize;
+                lengths.extend(std::iter::repeat(0u8).take(repeat));
+            }
+        }
+    }
+    if lengths.len() > total {
+        return Err(Error::Invalid("lengths run past the codes"));
+    }
+    if lengths[END_OF_BLOCK] == 0 {
+        return Err(Error::Invalid("no end-of-block code"));
+    }
+    let literals = Decoder::new(&lengths[..literal_count], Fill::SingleCode)?;
+    let distances = Decoder::new(&lengths[literal_count..], Fill::SingleCode)?;
+    Ok((literals, distances))
+}
+
+fn codes(
+    reader: &mut BitReader<'_>,
+    out: &mut Vec<u8>,
+    limit: usize,
+    literals: &Decoder,
+    distances: &Decoder,
+) -> Result<(), Error> {
+    loop {
+        let symbol = literals.decode(reader)?;
+        if symbol < 256 {
+            if out.len() >= limit {
+                return Err(Error::TooLarge);
+            }
+            out.push((symbol & 0xFF) as u8);
+        } else if symbol == END_OF_BLOCK {
+            return Ok(());
+        } else {
+            let index = symbol - 257;
+            if index >= LENGTH_BASE.len() {
+                return Err(Error::Invalid("bad length symbol"));
+            }
+            let length = usize::from(LENGTH_BASE[index]) + reader.bits(u32::from(LENGTH_EXTRA[index]))? as usize;
+            let distance_index = distances.decode(reader)?;
+            if distance_index >= DISTANCE_BASE.len() {
+                return Err(Error::Invalid("bad distance symbol"));
+            }
+            let distance = usize::from(DISTANCE_BASE[distance_index])
+                + reader.bits(u32::from(DISTANCE_EXTRA[distance_index]))? as usize;
+            if distance > out.len() {
+                return Err(Error::Invalid("distance before the start"));
+            }
+            if out.len() + length > limit {
+                return Err(Error::TooLarge);
+            }
+            let start = out.len() - distance;
+            for offset in 0..length {
+                let byte = out[start + offset];
+                out.push(byte);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_stored_block() {
+        let data = [0x01, 0x03, 0x00, 0xFC, 0xFF, b'a', b'b', b'c'];
+        assert_eq!(inflate(&data, 10).unwrap(), b"abc");
+        assert_eq!(inflate(&data, 2), Err(Error::TooLarge));
+        assert_eq!(inflate(&data[..6], 10), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn rejects_bad_streams() {
+        assert_eq!(inflate(&[0x07], 10), Err(Error::Invalid("reserved block type")));
+        assert_eq!(inflate(&[0x01, 0x03, 0x00, 0x00, 0x00], 10), Err(Error::Invalid("stored length check")));
+        assert_eq!(inflate(&[], 10), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn decoders_refuse_bad_codes() {
+        assert!(Decoder::new(&[1, 1, 1], Fill::Complete).is_err());
+        assert!(Decoder::new(&[1, 1, 1], Fill::Fixed).is_err());
+        assert!(Decoder::new(&[1, 2], Fill::Complete).is_err());
+        assert!(Decoder::new(&[1, 2], Fill::SingleCode).is_err());
+        assert!(Decoder::new(&[1, 0], Fill::SingleCode).is_ok());
+        assert!(Decoder::new(&[1, 1], Fill::Complete).is_ok());
+        assert!(Decoder::new(&fixed_distance_lengths(), Fill::Fixed).is_ok());
+    }
+}

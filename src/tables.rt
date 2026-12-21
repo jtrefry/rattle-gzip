@@ -1,0 +1,101 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Fixed tables from RFC 1951.
+
+/// Shortest match length.
+pub const MIN_MATCH: usize = 3;
+/// Longest match length.
+pub const MAX_MATCH: usize = 258;
+/// Farthest match distance.
+pub const WINDOW: usize = 32768;
+/// End-of-block symbol.
+pub const END_OF_BLOCK: usize = 256;
+/// Literal and length symbols.
+pub const LITERAL_CODES: usize = 286;
+/// Distance symbols.
+pub const DISTANCE_CODES: usize = 30;
+/// Code length symbols.
+pub const LENGTH_CODES: usize = 19;
+
+/// Base length of length symbols 257 to 285.
+pub const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+];
+/// Extra bits of length symbols 257 to 285.
+pub const LENGTH_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+/// Base distance of distance symbols 0 to 29.
+pub const DISTANCE_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+/// Extra bits of distance symbols 0 to 29.
+pub const DISTANCE_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+    13, 13,
+];
+/// Order in which code length code lengths are sent.
+pub const LENGTH_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+/// Length symbol index (0 for symbol 257) for a match length of 3 to 258.
+pub fn length_symbol(length: usize) -> usize {
+    let mut index = LENGTH_BASE.len() - 1;
+    while index > 0 && usize::from(LENGTH_BASE[index]) > length {
+        index -= 1;
+    }
+    index
+}
+
+/// Distance symbol for a distance of 1 to 32768.
+pub fn distance_symbol(distance: usize) -> usize {
+    let mut index = DISTANCE_BASE.len() - 1;
+    while index > 0 && usize::from(DISTANCE_BASE[index]) > distance {
+        index -= 1;
+    }
+    index
+}
+
+/// Code lengths of the fixed literal and length code.
+pub fn fixed_literal_lengths() -> Vec<u8> {
+    let mut lengths = vec![8u8; 288];
+    for length in lengths.iter_mut().take(256).skip(144) {
+        *length = 9;
+    }
+    for length in lengths.iter_mut().take(280).skip(256) {
+        *length = 7;
+    }
+    lengths
+}
+
+/// Code lengths of the fixed distance code.
+pub fn fixed_distance_lengths() -> Vec<u8> {
+    vec![5u8; 30]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbols_cover_their_ranges() {
+        assert_eq!(length_symbol(3), 0);
+        assert_eq!(length_symbol(10), 7);
+        assert_eq!(length_symbol(11), 8);
+        assert_eq!(length_symbol(12), 8);
+        assert_eq!(length_symbol(257), 27);
+        assert_eq!(length_symbol(258), 28);
+        assert_eq!(distance_symbol(1), 0);
+        assert_eq!(distance_symbol(5), 4);
+        assert_eq!(distance_symbol(6), 4);
+        assert_eq!(distance_symbol(32768), 29);
+        for length in MIN_MATCH..=MAX_MATCH {
+            let symbol = length_symbol(length);
+            let extra = usize::from(LENGTH_EXTRA[symbol]);
+            let base = usize::from(LENGTH_BASE[symbol]);
+            assert!(length >= base && length - base < (1 << extra) || (symbol == 28 && length == 258));
+        }
+    }
+}

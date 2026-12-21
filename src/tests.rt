@@ -1,0 +1,155 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Round trips at every level, and streams written by zlib and Python's
+//! `gzip`. `scripts/crosscheck.sh` checks the other direction: that zlib
+//! reads what this crate writes.
+
+use crate::*;
+
+// Made with Python 3.12 zlib and gzip. See scripts/crosscheck.sh.
+const ZLIB_DYNAMIC: &[u8] = &[0x95, 0xd4, 0xbb, 0x0d, 0xc3, 0x30, 0x10, 0x04, 0xd1, 0xdc, 0x55, 0x10, 0x6a, 0xc0, 0xbe, 0x5d, 0xff, 0x41, 0xab, 0x0a, 0x37, 0x40, 0x18, 0x82, 0x45, 0x98, 0x81, 0x00, 0xaa, 0x7f, 0x58, 0x05, 0x28, 0x99, 0xe4, 0xa2, 0xc9, 0x1e, 0xf6, 0x72, 0xab, 0xe9, 0xd3, 0x4a, 0xef, 0xaf, 0x61, 0x2d, 0xfd, 0x37, 0x8c, 0xef, 0xed, 0xa6, 0xd3, 0x33, 0xf5, 0xb9, 0x2e, 0x69, 0x9d, 0xa7, 0xb4, 0x94, 0xef, 0x94, 0x8f, 0xad, 0x8e, 0x87, 0xbc, 0xdb, 0x06, 0x68, 0x05, 0x5a, 0x83, 0xf6, 0x0c, 0xda, 0x0b, 0x68, 0xaf, 0xa0, 0xbd, 0x81, 0xf6, 0x0e, 0xda, 0x07, 0xb1, 0x40, 0x70, 0x44, 0x2e, 0x08, 0x5d, 0x10, 0xbb, 0x20, 0x78, 0x41, 0xf4, 0x82, 0xf0, 0x05, 0xf1, 0x0b, 0x02, 0x18, 0x44, 0x50, 0x44, 0x50, 0x68, 0x7b, 0x44, 0x50, 0x44, 0x50, 0x44, 0x50, 0x44, 0x50, 0x44, 0x50, 0x44, 0x50, 0x44, 0x50, 0x44, 0xd0, 0x44, 0xd0, 0x44, 0xd0, 0xe8, 0x7d, 0x12, 0x41, 0x13, 0x41, 0x13, 0x41, 0x13, 0x41, 0x13, 0x41, 0x13, 0x41, 0xef, 0x0b, 0xfe, 0x01];
+const ZLIB_FIXED: &[u8] = &[0x4b, 0x4c, 0x4a, 0x4e, 0x84, 0x21, 0x85, 0x8c, 0xd4, 0x9c, 0x9c, 0x7c, 0x64, 0x12, 0x00];
+const PYTHON_GZIP: &[u8] = &[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x27, 0xb9, 0x00, 0x00, 0x88, 0x59, 0x0b, 0x18, 0x00, 0x00, 0x00];
+const PYTHON_GZIP_NAMED: &[u8] = &[0x1f, 0x8b, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x66, 0x69, 0x6c, 0x65, 0x2e, 0x74, 0x78, 0x74, 0x00, 0xcb, 0x4b, 0xcc, 0x4d, 0x4d, 0x01, 0x00, 0x87, 0xcc, 0xe0, 0x71, 0x05, 0x00, 0x00, 0x00];
+
+fn page_text() -> Vec<u8> {
+    let mut text = Vec::new();
+    for index in 0..40 {
+        text.extend_from_slice(format!("<li class=\"task\">Task {index}: ship the page</li>\n").as_bytes());
+    }
+    text
+}
+
+/// Bytes from a fixed linear congruential generator, which do not compress.
+fn noise(length: usize, seed: u32) -> Vec<u8> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(length);
+    for _ in 0..length {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        out.push(((state >> 16) & 0xFF) as u8);
+    }
+    out
+}
+
+fn samples() -> Vec<Vec<u8>> {
+    let mut repeated = Vec::new();
+    for _ in 0..3000 {
+        repeated.extend_from_slice(b"abcabcabd");
+    }
+    let mut mixed = page_text();
+    mixed.extend(noise(5000, 7));
+    mixed.extend(page_text());
+    vec![
+        Vec::new(),
+        b"a".to_vec(),
+        b"ab".to_vec(),
+        b"abc".to_vec(),
+        vec![0u8; 100_000],
+        repeated,
+        page_text(),
+        noise(70_000, 1),
+        noise(65_535, 2),
+        mixed,
+    ]
+}
+
+#[test]
+fn every_level_round_trips() {
+    for sample in samples() {
+        for level in 0..=9 {
+            let packed = compress(&sample, Compression::new(level));
+            let unpacked = decompress(&packed, sample.len()).unwrap();
+            assert_eq!(unpacked, sample, "level {level}, {} bytes", sample.len());
+            let raw = deflate(&sample, Compression::new(level));
+            assert_eq!(inflate(&raw, sample.len()).unwrap(), sample);
+        }
+    }
+}
+
+#[test]
+fn long_inputs_round_trip_across_many_blocks() {
+    let data = rows();
+    let packed = compress(&data, Compression::best());
+    assert!(packed.len() < data.len() / 4);
+    assert_eq!(decompress(&packed, data.len()).unwrap(), data);
+}
+
+#[test]
+fn text_compresses_and_noise_does_not_grow_much() {
+    let text = page_text();
+    // Lazy matching does not always beat greedy, even in zlib, so only
+    // require the levels to stay close.
+    let best = compress(&text, Compression::best()).len();
+    let fast = compress(&text, Compression::fast()).len();
+    assert!(best <= fast + fast / 20, "best {best}, fast {fast}");
+    assert!(best * 5 < text.len(), "best {best} of {}", text.len());
+    let random = noise(70_000, 3);
+    assert!(compress(&random, Compression::best()).len() <= random.len() + 64);
+}
+
+#[test]
+fn reads_zlib_dynamic_and_fixed_blocks() {
+    assert_eq!(inflate(ZLIB_DYNAMIC, 10_000).unwrap(), page_text());
+    assert_eq!(inflate(ZLIB_FIXED, 100).unwrap(), b"abcabcabcabc hello hello hello");
+}
+
+#[test]
+fn reads_python_gzip_files() {
+    assert_eq!(decompress(PYTHON_GZIP, 100).unwrap(), b"hello hello hello hello\n");
+    assert_eq!(decompress(PYTHON_GZIP_NAMED, 100).unwrap(), b"named");
+}
+
+/// Raw DEFLATE sizes from Python 3.12 zlib for `rows()`, at levels 1 and 9.
+const ZLIB_ROWS_LEVEL_1: usize = 227_465;
+const ZLIB_ROWS_LEVEL_9: usize = 215_331;
+
+fn rows() -> Vec<u8> {
+    let mut data = Vec::new();
+    for index in 0..60_000u32 {
+        data.extend_from_slice(format!("row {} value {}\n", index, index % 97).as_bytes());
+    }
+    data
+}
+
+#[test]
+fn within_one_percent_of_zlib() {
+    let page = deflate(&page_text(), Compression::best()).len();
+    assert!(page <= ZLIB_DYNAMIC.len() + ZLIB_DYNAMIC.len() / 100, "ours {page}, zlib {}", ZLIB_DYNAMIC.len());
+    let data = rows();
+    let best = deflate(&data, Compression::best()).len();
+    assert!(best <= ZLIB_ROWS_LEVEL_9 + ZLIB_ROWS_LEVEL_9 / 100, "ours {best}, zlib {ZLIB_ROWS_LEVEL_9}");
+    let fast = deflate(&data, Compression::fast()).len();
+    assert!(fast <= ZLIB_ROWS_LEVEL_1, "ours {fast}, zlib {ZLIB_ROWS_LEVEL_1}");
+}
+
+#[test]
+fn limits_stop_expansion() {
+    let packed = compress(&vec![0u8; 1_000_000], Compression::best());
+    assert!(packed.len() < 2_000);
+    assert_eq!(decompress(&packed, 999_999), Err(Error::TooLarge));
+    assert_eq!(decompress(&packed, 1_000_000).unwrap().len(), 1_000_000);
+}
+
+#[test]
+fn truncation_anywhere_is_an_error() {
+    let packed = compress(&page_text(), Compression::best());
+    for cut in 0..packed.len() {
+        assert!(decompress(&packed[..cut], 10_000).is_err(), "cut at {cut}");
+    }
+}
+
+#[test]
+fn flipped_bits_never_yield_wrong_data() {
+    let text = page_text();
+    let packed = compress(&text, Compression::best());
+    for at in 10..packed.len() {
+        let mut broken = packed.clone();
+        broken[at] ^= 0x10;
+        match decompress(&broken, 10_000) {
+            // A flip in unused padding bits still decodes the original.
+            Ok(out) => assert_eq!(out, text, "flip at {at}"),
+            Err(_) => {}
+        }
+    }
+}
