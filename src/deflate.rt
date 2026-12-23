@@ -7,6 +7,7 @@
 //! stored, fixed Huffman, or dynamic Huffman, whichever is smallest.
 
 use crate::huffman::{code_lengths, codes};
+use crate::lookup::{add, at, set};
 use crate::tables::{
     distance_symbol, fixed_distance_lengths, fixed_literal_lengths, length_symbol, DISTANCE_BASE,
     DISTANCE_CODES, DISTANCE_EXTRA, END_OF_BLOCK, LENGTH_BASE, LENGTH_CODES, LENGTH_EXTRA,
@@ -91,8 +92,12 @@ const TOO_FAR: usize = 4096;
 /// Largest stored block.
 const STORED_MAX: usize = 65535;
 
-fn hash(data: &[u8], at: usize) -> usize {
-    let value = (u32::from(data[at]) << 10) ^ (u32::from(data[at + 1]) << 5) ^ u32::from(data[at + 2]);
+/// Hash of the three bytes at the start of `next`.
+fn hash(next: &[u8]) -> usize {
+    let [first, second, third, ..] = next else {
+        return 0;
+    };
+    let value = (u32::from(*first) << 10) ^ (u32::from(*second) << 5) ^ u32::from(*third);
     (value as usize) & ((1 << HASH_BITS) - 1)
 }
 
@@ -113,43 +118,50 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn insert(&mut self, at: usize) {
-        if at + MIN_MATCH <= self.data.len() {
-            let key = hash(self.data, at);
-            self.prev[at] = self.head[key];
-            self.head[key] = (at & 0xFFFF_FFFF) as u32;
+    /// The bytes from `position` on.
+    fn from(&self, position: usize) -> &'a [u8] {
+        self.data.get(position..).unwrap_or(&[])
+    }
+
+    fn insert(&mut self, position: usize) {
+        let next = self.from(position);
+        if next.len() >= MIN_MATCH {
+            let key = hash(next);
+            set(&mut self.prev, position, at(&self.head, key));
+            set(&mut self.head, key, (position & 0xFFFF_FFFF) as u32);
         }
     }
 
-    /// Longest earlier match at `at`, as (length, distance), or length 0.
-    fn longest(&self, at: usize) -> (usize, usize) {
-        let data = self.data;
-        if at + MIN_MATCH > data.len() {
+    /// Longest earlier match at `position`, as (length, distance), or length 0.
+    fn longest(&self, position: usize) -> (usize, usize) {
+        let next = self.from(position);
+        if next.len() < MIN_MATCH {
             return (0, 0);
         }
-        let most = (data.len() - at).min(MAX_MATCH);
-        let mut best = (0, 0);
-        let mut candidate = self.head[hash(data, at)];
-        let mut chain = self.effort.chain;
-        while candidate != NO_POSITION && chain > 0 {
-            let start = candidate as usize;
-            if start >= at || at - start > WINDOW {
+        let most = next.len().min(MAX_MATCH);
+        let mut best = (0usize, 0usize);
+        let mut candidate = at(&self.head, hash(next));
+        for _ in 0..self.effort.chain {
+            if candidate == NO_POSITION {
                 break;
             }
-            if data[start + best.0] == data[at + best.0] || best.0 == 0 {
-                let mut length = 0;
-                while length < most && data[start + length] == data[at + length] {
-                    length += 1;
-                }
+            let start = candidate as usize;
+            let distance = position.saturating_sub(start);
+            if distance == 0 || distance > WINDOW {
+                break;
+            }
+            let earlier = self.from(start);
+            // A longer match must also agree where the best one ended.
+            if best.0 == 0 || earlier.get(best.0) == next.get(best.0) {
+                let length = earlier.iter().zip(next).take(most).take_while(|(a, b)| a == b).count();
                 if length > best.0 {
-                    best = (length, at - start);
-                    if length >= self.effort.nice || length == most {
+                    best = (length, distance);
+                    if length >= self.effort.nice || length >= most {
                         break;
                     }
                 }
             }
-            candidate = self.prev[start];
-            chain -= 1;
+            candidate = at(&self.prev, start);
         }
         // A 3-byte match from far back costs more bits than three literals.
         if best.0 < MIN_MATCH || (best.0 == MIN_MATCH && best.1 > TOO_FAR) {
@@ -162,37 +174,34 @@ impl<'a> Matcher<'a> {
 
 fn tokenize(data: &[u8], level: u8) -> Vec<Token> {
     let mut matcher = Matcher::new(data, level);
-    let mut tokens = Vec::with_capacity(data.len() / 2 + 1);
-    let mut at = 0;
+    let mut tokens = Vec::with_capacity(data.len() / 2);
+    let mut position = 0usize;
     // Every position before `inserted` is in the hash chains.
-    let mut inserted = 0;
-    while at < data.len() {
-        while inserted < at {
+    let mut inserted = 0usize;
+    while let Some(byte) = data.get(position) {
+        while inserted < position {
             matcher.insert(inserted);
-            inserted += 1;
+            inserted = inserted.saturating_add(1);
         }
-        let (length, distance) = matcher.longest(at);
-        if length >= MIN_MATCH && matcher.effort.lazy && length < matcher.effort.nice {
+        let (length, distance) = matcher.longest(position);
+        let mut matched = length >= MIN_MATCH;
+        if matched && matcher.effort.lazy && length < matcher.effort.nice {
             // Lazy matching: if the next position has a longer match, send
             // this byte as a literal and take that one instead.
-            matcher.insert(at);
-            inserted = at + 1;
-            let (next_length, _) = matcher.longest(at + 1);
-            if next_length > length {
-                tokens.push(Token::Literal(data[at]));
-                at += 1;
-                continue;
-            }
+            matcher.insert(position);
+            inserted = position.saturating_add(1);
+            let (next_length, _) = matcher.longest(inserted);
+            matched = next_length <= length;
         }
-        if length >= MIN_MATCH {
+        if matched {
             tokens.push(Token::Match {
                 length: (length & 0xFFFF) as u16,
                 distance: (distance & 0xFFFF) as u16,
             });
-            at += length;
+            position = position.saturating_add(length);
         } else {
-            tokens.push(Token::Literal(data[at]));
-            at += 1;
+            tokens.push(Token::Literal(*byte));
+            position = position.saturating_add(1);
         }
     }
     tokens
@@ -212,13 +221,14 @@ impl BitWriter {
 
     /// Write the low `count` bits of `value`, up to 32.
     fn put(&mut self, value: u32, count: u32) {
-        let masked = if count >= 32 { u64::from(value) } else { u64::from(value) & ((1u64 << count) - 1) };
-        self.bits |= masked << self.count;
-        self.count += count;
+        let count = count.min(32);
+        let masked = u64::from(value) & 1u64.checked_shl(count).unwrap_or(0).wrapping_sub(1);
+        self.bits |= masked.checked_shl(self.count).unwrap_or(0);
+        self.count = self.count.saturating_add(count);
         while self.count >= 8 {
             self.out.push((self.bits & 0xFF) as u8);
             self.bits >>= 8;
-            self.count -= 8;
+            self.count = self.count.saturating_sub(8);
         }
     }
 
@@ -250,7 +260,7 @@ impl Code {
     }
 
     fn put(&self, writer: &mut BitWriter, symbol: usize) {
-        writer.put(u32::from(self.codes[symbol]), u32::from(self.lengths[symbol]));
+        writer.put(u32::from(at(&self.codes, symbol)), u32::from(at(&self.lengths, symbol)));
     }
 }
 
@@ -268,17 +278,19 @@ fn count(tokens: &[Token]) -> Counts {
     let mut extra_bits = 0u64;
     for token in tokens {
         match *token {
-            Token::Literal(byte) => literals[usize::from(byte)] += 1,
+            Token::Literal(byte) => add(&mut literals, usize::from(byte), 1),
             Token::Match { length, distance } => {
                 let length_index = length_symbol(usize::from(length));
                 let distance_index = distance_symbol(usize::from(distance));
-                literals[257 + length_index] += 1;
-                distances[distance_index] += 1;
-                extra_bits += u64::from(LENGTH_EXTRA[length_index]) + u64::from(DISTANCE_EXTRA[distance_index]);
+                add(&mut literals, length_index.saturating_add(257), 1);
+                add(&mut distances, distance_index, 1);
+                extra_bits = extra_bits
+                    .saturating_add(u64::from(at(&LENGTH_EXTRA, length_index)))
+                    .saturating_add(u64::from(at(&DISTANCE_EXTRA, distance_index)));
             }
         }
     }
-    literals[END_OF_BLOCK] += 1;
+    add(&mut literals, END_OF_BLOCK, 1);
     Counts { literals, distances, extra_bits }
 }
 
@@ -286,8 +298,8 @@ fn coded_bits(freqs: &[u32], lengths: &[u8]) -> u64 {
     freqs
         .iter()
         .zip(lengths.iter())
-        .map(|(freq, length)| u64::from(*freq) * u64::from(*length))
-        .sum()
+        .map(|(freq, length)| u64::from(*freq).saturating_mul(u64::from(*length)))
+        .fold(0, u64::saturating_add)
 }
 
 /// The header of a dynamic block: code length symbols as (symbol, extra
@@ -297,50 +309,47 @@ struct DynamicHeader {
     distance_count: usize,
     symbols: Vec<(u8, u8)>,
     length_code: Code,
-    length_code_count: usize,
+    /// Lengths of `length_code`, in the order they are sent.
+    ordered: Vec<u8>,
 }
 
 impl DynamicHeader {
     fn new(literal_lengths: &[u8], distance_lengths: &[u8]) -> DynamicHeader {
-        let mut literal_count = LITERAL_CODES;
-        while literal_count > 257 && literal_lengths[literal_count - 1] == 0 {
-            literal_count -= 1;
-        }
-        let mut distance_count = DISTANCE_CODES;
-        while distance_count > 1 && distance_lengths[distance_count - 1] == 0 {
-            distance_count -= 1;
-        }
-        let mut all = Vec::with_capacity(literal_count + distance_count);
-        all.extend_from_slice(&literal_lengths[..literal_count]);
-        all.extend_from_slice(&distance_lengths[..distance_count]);
+        let literal_lengths = used(literal_lengths, 257);
+        let distance_lengths = used(distance_lengths, 1);
+        let mut all = literal_lengths.to_vec();
+        all.extend_from_slice(distance_lengths);
         let symbols = run_lengths(&all);
         let mut freqs = vec![0u32; LENGTH_CODES];
         for (symbol, _) in &symbols {
-            freqs[usize::from(*symbol)] += 1;
+            add(&mut freqs, usize::from(*symbol), 1);
         }
         let length_code = Code::new(code_lengths(&freqs, 7));
-        let mut length_code_count = LENGTH_CODES;
-        while length_code_count > 4 && length_code.lengths[LENGTH_ORDER[length_code_count - 1]] == 0 {
-            length_code_count -= 1;
+        let ordered: Vec<u8> = LENGTH_ORDER.iter().map(|symbol| at(&length_code.lengths, *symbol)).collect();
+        DynamicHeader {
+            literal_count: literal_lengths.len(),
+            distance_count: distance_lengths.len(),
+            symbols,
+            length_code,
+            ordered: used(&ordered, 4).to_vec(),
         }
-        DynamicHeader { literal_count, distance_count, symbols, length_code, length_code_count }
     }
 
     fn bits(&self) -> u64 {
-        let mut bits = 5 + 5 + 4 + 3 * self.length_code_count as u64;
+        let mut bits = (self.ordered.len() as u64).saturating_mul(3).saturating_add(5 + 5 + 4);
         for (symbol, _) in &self.symbols {
             let symbol = usize::from(*symbol);
-            bits += u64::from(self.length_code.lengths[symbol]) + extra_for(symbol);
+            bits = bits.saturating_add(u64::from(at(&self.length_code.lengths, symbol))).saturating_add(extra_for(symbol));
         }
         bits
     }
 
     fn write(&self, writer: &mut BitWriter) {
-        writer.put(((self.literal_count - 257) & 0x1F) as u32, 5);
-        writer.put(((self.distance_count - 1) & 0x1F) as u32, 5);
-        writer.put(((self.length_code_count - 4) & 0xF) as u32, 4);
-        for index in 0..self.length_code_count {
-            writer.put(u32::from(self.length_code.lengths[LENGTH_ORDER[index]]), 3);
+        writer.put((self.literal_count.saturating_sub(257) & 0x1F) as u32, 5);
+        writer.put((self.distance_count.saturating_sub(1) & 0x1F) as u32, 5);
+        writer.put((self.ordered.len().saturating_sub(4) & 0xF) as u32, 4);
+        for length in &self.ordered {
+            writer.put(u32::from(*length), 3);
         }
         for (symbol, extra) in &self.symbols {
             let symbol = usize::from(*symbol);
@@ -351,6 +360,12 @@ impl DynamicHeader {
             }
         }
     }
+}
+
+/// `lengths` without the zeros at its end, but at least `least` of them.
+fn used(lengths: &[u8], least: usize) -> &[u8] {
+    let last = lengths.iter().rposition(|length| *length != 0).map_or(0, |last| last.saturating_add(1));
+    lengths.get(..last.max(least)).unwrap_or(lengths)
 }
 
 fn extra_for(symbol: usize) -> u64 {
@@ -365,39 +380,32 @@ fn extra_for(symbol: usize) -> u64 {
 /// Run-length code a list of code lengths with symbols 16, 17, and 18.
 fn run_lengths(lengths: &[u8]) -> Vec<(u8, u8)> {
     let mut out = Vec::new();
-    let mut index = 0;
-    while index < lengths.len() {
-        let value = lengths[index];
-        let mut run = 1;
-        while index + run < lengths.len() && lengths[index + run] == value {
-            run += 1;
-        }
-        index += run;
+    let mut rest = lengths;
+    while let Some(value) = rest.first().copied() {
+        let run = rest.iter().take_while(|length| **length == value).count();
+        rest = rest.get(run..).unwrap_or(&[]);
+        let mut left = run;
         if value == 0 {
-            let mut left = run;
             while left >= 11 {
                 let take = left.min(138);
-                out.push((18, ((take - 11) & 0x7F) as u8));
-                left -= take;
+                out.push((18, (take.saturating_sub(11) & 0x7F) as u8));
+                left = left.saturating_sub(take);
             }
             if left >= 3 {
-                out.push((17, ((left - 3) & 0x7) as u8));
+                out.push((17, (left.saturating_sub(3) & 0x7) as u8));
                 left = 0;
-            }
-            for _ in 0..left {
-                out.push((0, 0));
             }
         } else {
             out.push((value, 0));
-            let mut left = run - 1;
+            left = left.saturating_sub(1);
             while left >= 3 {
                 let take = left.min(6);
-                out.push((16, ((take - 3) & 0x3) as u8));
-                left -= take;
+                out.push((16, (take.saturating_sub(3) & 0x3) as u8));
+                left = left.saturating_sub(take);
             }
-            for _ in 0..left {
-                out.push((value, 0));
-            }
+        }
+        for _ in 0..left {
+            out.push((value, 0));
         }
     }
     out
@@ -411,16 +419,16 @@ fn write_tokens(writer: &mut BitWriter, tokens: &[Token], literals: &Code, dista
                 let length = usize::from(length);
                 let distance = usize::from(distance);
                 let length_index = length_symbol(length);
-                literals.put(writer, 257 + length_index);
-                let length_extra = u32::from(LENGTH_EXTRA[length_index]);
+                literals.put(writer, length_index.saturating_add(257));
+                let length_extra = u32::from(at(&LENGTH_EXTRA, length_index));
                 if length_extra > 0 {
-                    writer.put(((length - usize::from(LENGTH_BASE[length_index])) & 0xFFFF) as u32, length_extra);
+                    writer.put((length.saturating_sub(usize::from(at(&LENGTH_BASE, length_index))) & 0xFFFF) as u32, length_extra);
                 }
                 let distance_index = distance_symbol(distance);
                 distances.put(writer, distance_index);
-                let distance_extra = u32::from(DISTANCE_EXTRA[distance_index]);
+                let distance_extra = u32::from(at(&DISTANCE_EXTRA, distance_index));
                 if distance_extra > 0 {
-                    writer.put(((distance - usize::from(DISTANCE_BASE[distance_index])) & 0xFFFF) as u32, distance_extra);
+                    writer.put((distance.saturating_sub(usize::from(at(&DISTANCE_BASE, distance_index))) & 0xFFFF) as u32, distance_extra);
                 }
             }
         }
@@ -452,7 +460,7 @@ fn write_stored(writer: &mut BitWriter, bytes: &[u8], last: bool) {
 
 /// Raw DEFLATE stream of `data`, with no gzip or zlib wrapper.
 pub fn deflate(data: &[u8], level: Compression) -> Vec<u8> {
-    let mut writer = BitWriter::new(data.len() / 2 + 64);
+    let mut writer = BitWriter::new(data.len() / 2);
     if level.level() == 0 {
         write_stored(&mut writer, data, true);
         return writer.finish();
@@ -460,7 +468,7 @@ pub fn deflate(data: &[u8], level: Compression) -> Vec<u8> {
     let tokens = tokenize(data, level.level());
     let fixed_literals = Code::new(fixed_literal_lengths());
     let fixed_distances = Code::new(fixed_distance_lengths());
-    let mut consumed = 0;
+    let mut rest = data;
     let mut blocks = tokens.chunks(BLOCK_TOKENS).peekable();
     if tokens.is_empty() {
         writer.put(1, 1);
@@ -476,25 +484,25 @@ pub fn deflate(data: &[u8], level: Compression) -> Vec<u8> {
                 Token::Literal(_) => 1,
                 Token::Match { length, .. } => usize::from(length),
             })
-            .sum();
-        let raw = &data[consumed..consumed + span];
-        consumed += span;
+            .fold(0, usize::saturating_add);
+        let (raw, after) = rest.split_at(span.min(rest.len()));
+        rest = after;
 
         let counts = count(block);
         let literal_lengths = code_lengths(&counts.literals, 15);
         let distance_lengths = code_lengths(&counts.distances, 15);
         let header = DynamicHeader::new(&literal_lengths, &distance_lengths);
-        let dynamic_bits = 3
-            + header.bits()
-            + coded_bits(&counts.literals, &literal_lengths)
-            + coded_bits(&counts.distances, &distance_lengths)
-            + counts.extra_bits;
-        let fixed_bits = 3
-            + coded_bits(&counts.literals, &fixed_literals.lengths)
-            + coded_bits(&counts.distances, &fixed_distances.lengths)
-            + counts.extra_bits;
-        let chunks = (raw.len() + STORED_MAX - 1) / STORED_MAX;
-        let stored_bits = (chunks.max(1) as u64) * (3 + 7 + 32) + 8 * raw.len() as u64;
+        // Each also has the same three bits before it.
+        let dynamic_bits = header
+            .bits()
+            .saturating_add(coded_bits(&counts.literals, &literal_lengths))
+            .saturating_add(coded_bits(&counts.distances, &distance_lengths))
+            .saturating_add(counts.extra_bits);
+        let fixed_bits = coded_bits(&counts.literals, &fixed_literals.lengths)
+            .saturating_add(coded_bits(&counts.distances, &fixed_distances.lengths))
+            .saturating_add(counts.extra_bits);
+        let chunks = raw.len().div_ceil(STORED_MAX).max(1) as u64;
+        let stored_bits = chunks.saturating_mul(3 + 7 + 32).saturating_add((raw.len() as u64).saturating_mul(8)).saturating_sub(3);
 
         if stored_bits < dynamic_bits && stored_bits < fixed_bits {
             write_stored(&mut writer, raw, last);

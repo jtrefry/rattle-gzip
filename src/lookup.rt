@@ -1,0 +1,34 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Table access that cannot panic.
+//!
+//! The indexes in this crate are in range by construction, which its tests
+//! check against Python's zlib. These say what happens if one were not, so
+//! that no input can stop the program.
+
+/// The item at `index`, or zero past the end.
+pub fn at<T: Copy + Default>(items: &[T], index: usize) -> T {
+    items.get(index).copied().unwrap_or_default()
+}
+
+/// Put `value` at `index`, or nowhere past the end.
+pub fn set<T: Copy>(items: &mut [T], index: usize, value: T) {
+    if let Some(slot) = items.get_mut(index) {
+        *slot = value;
+    }
+}
+
+/// Add `amount` to the count at `index`, or to nothing past the end.
+pub fn add(counts: &mut [u32], index: usize, amount: u32) {
+    if let Some(count) = counts.get_mut(index) {
+        *count = count.saturating_add(amount);
+    }
+}
+
+/// Take one from the count at `index`.
+pub fn take_one(counts: &mut [u32], index: usize) {
+    if let Some(count) = counts.get_mut(index) {
+        *count = count.saturating_sub(1);
+    }
+}

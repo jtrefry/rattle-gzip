@@ -45,20 +45,25 @@ pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     if data.len() < 18 {
         return Err(Error::Truncated);
     }
-    if data[0..2] != MAGIC {
+    let [first, second, method, flags, ..] = data else {
+        return Err(Error::Truncated);
+    };
+    if [*first, *second] != MAGIC {
         return Err(Error::Invalid("not gzip"));
     }
-    if data[2] != DEFLATE_METHOD {
+    if *method != DEFLATE_METHOD {
         return Err(Error::Invalid("not deflate"));
     }
-    let flags = data[3];
+    let flags = *flags;
     if flags & RESERVED != 0 {
         return Err(Error::Invalid("reserved gzip flag"));
     }
-    let mut at = 10;
+    let mut at = 10usize;
     if flags & FEXTRA != 0 {
-        let length = data.get(at..at + 2).ok_or(Error::Truncated)?;
-        at += 2 + usize::from(u16::from_le_bytes([length[0], length[1]]));
+        let Some([low, high, ..]) = data.get(at..) else {
+            return Err(Error::Truncated);
+        };
+        at = at.saturating_add(2).saturating_add(usize::from(u16::from_le_bytes([*low, *high])));
     }
     if flags & FNAME != 0 {
         at = skip_text(data, at)?;
@@ -67,19 +72,17 @@ pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
         at = skip_text(data, at)?;
     }
     if flags & FHCRC != 0 {
-        at += 2;
+        at = at.saturating_add(2);
     }
     let body = data.get(at..).ok_or(Error::Truncated)?;
     let (out, used) = inflate_prefix(body, limit)?;
     let trailer = body.get(used..).ok_or(Error::Truncated)?;
-    if trailer.len() < 8 {
-        return Err(Error::Truncated);
-    }
-    if trailer.len() > 8 {
-        return Err(Error::Invalid("data after the gzip member"));
-    }
-    let crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-    let size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+    let [a, b, c, d, e, f, g, h] = trailer else {
+        let short = trailer.len() < 8;
+        return Err(if short { Error::Truncated } else { Error::Invalid("data after the gzip member") });
+    };
+    let crc = u32::from_le_bytes([*a, *b, *c, *d]);
+    let size = u32::from_le_bytes([*e, *f, *g, *h]);
     if crc != crc32(&out) || size != (out.len() as u64 & 0xFFFF_FFFF) as u32 {
         return Err(Error::Checksum);
     }
@@ -89,7 +92,7 @@ pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
 fn skip_text(data: &[u8], at: usize) -> Result<usize, Error> {
     let rest = data.get(at..).ok_or(Error::Truncated)?;
     let end = rest.iter().position(|byte| *byte == 0).ok_or(Error::Truncated)?;
-    Ok(at + end + 1)
+    Ok(at.saturating_add(end).saturating_add(1))
 }
 
 #[cfg(test)]

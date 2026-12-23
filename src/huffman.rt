@@ -3,6 +3,8 @@
 
 //! Length-limited Huffman codes for the encoder.
 
+use crate::lookup::{add, at, set, take_one};
+
 /// Code lengths for `freqs`, none longer than `limit`. Unused symbols get 0.
 ///
 /// When fewer than two symbols are used, two symbols get length 1, so every
@@ -31,73 +33,86 @@ pub fn code_lengths(freqs: &[u32], limit: u8) -> Vec<u8> {
 
     // Two-queue Huffman build. Nodes 0..count are leaves, in rising
     // frequency order. Internal nodes follow, also in rising order.
-    let mut weight: Vec<u64> = used.iter().map(|(freq, _)| u64::from(*freq)).collect();
+    let mut queues = Queues {
+        weight: used.iter().map(|(freq, _)| u64::from(*freq)).collect(),
+        leaves: count,
+        next_leaf: 0,
+        next_inner: count,
+    };
     let mut parent: Vec<usize> = vec![0; count];
-    let mut next_leaf = 0;
-    let mut next_inner = count;
-    while weight.len() < 2 * count - 1 {
-        let mut pick = || {
-            let leaf_ready = next_leaf < count;
-            let inner_ready = next_inner < weight.len();
-            if leaf_ready && (!inner_ready || weight[next_leaf] <= weight[next_inner]) {
-                next_leaf += 1;
-                next_leaf - 1
-            } else {
-                next_inner += 1;
-                next_inner - 1
-            }
-        };
-        let left = pick();
-        let right = pick();
-        let node = weight.len();
-        weight.push(weight[left].saturating_add(weight[right]));
+    for _ in 1..count {
+        let (left, right) = (queues.lightest(), queues.lightest());
+        let node = queues.weight.len();
+        let weight = at(&queues.weight, left).saturating_add(at(&queues.weight, right));
+        queues.weight.push(weight);
         parent.push(0);
-        parent[left] = node;
-        parent[right] = node;
+        set(&mut parent, left, node);
+        set(&mut parent, right, node);
     }
 
-    // Depths from the root, which is the last node.
-    let root = weight.len() - 1;
-    let mut depth = vec![0usize; weight.len()];
-    for node in (0..root).rev() {
-        depth[node] = depth[parent[node]] + 1;
+    // Depths from the root, which is the last node and has depth 0. Every
+    // other node comes before its parent.
+    let mut depth = vec![0usize; parent.len()];
+    for node in (0..parent.len()).rev().skip(1) {
+        let above = at(&depth, at(&parent, node));
+        set(&mut depth, node, above.saturating_add(1));
     }
 
     // Count codes per length, folding any longer than the limit into it.
-    let limit = usize::from(limit);
-    let mut per_length = vec![0usize; limit + 1];
-    for node in 0..count {
-        let length = depth[node].min(limit);
-        per_length[length] += 1;
+    let limit = usize::from(limit.min(15));
+    let mut per_length = [0u32; 16];
+    for deep in depth.iter().take(count) {
+        add(&mut per_length, (*deep).min(limit), 1);
     }
     // Restore Kraft's equality: sum of 2^(limit - length) over codes must be
     // 2^limit. Folding only adds weight, so remove it one unit at a time.
-    let full: u64 = 1u64 << limit;
+    let share = |length: usize| 1u64.checked_shl((limit.saturating_sub(length) & 0xF) as u32).unwrap_or(0);
     let mut total: u64 = 0;
     for length in 1..=limit {
-        total += (per_length[length] as u64) << (limit - length);
+        total = total.saturating_add(u64::from(at(&per_length, length)).saturating_mul(share(length)));
     }
-    while total > full {
-        per_length[limit] -= 1;
-        for length in (1..limit).rev() {
-            if per_length[length] > 0 {
-                per_length[length] -= 1;
-                per_length[length + 1] += 2;
-                break;
-            }
+    for _ in 0..total.saturating_sub(share(0)) {
+        take_one(&mut per_length, limit);
+        let shorter = (1..limit).rev().find(|length| at(&per_length, *length) > 0);
+        if let Some(length) = shorter {
+            take_one(&mut per_length, length);
+            add(&mut per_length, length.saturating_add(1), 2);
         }
-        total -= 1;
     }
 
     // The most frequent symbols get the shortest codes.
-    let mut next = count;
-    for length in 1..=limit {
-        for _ in 0..per_length[length] {
-            next -= 1;
-            lengths[used[next].1] = (length & 0xFF) as u8;
+    let mut symbols = used.iter().rev();
+    for (length, codes) in per_length.iter().enumerate().skip(1) {
+        for (_, symbol) in symbols.by_ref().take(*codes as usize) {
+            set(&mut lengths, *symbol, (length & 0xFF) as u8);
         }
     }
     lengths
+}
+
+/// Nodes still to be joined: the leaves, then the inner nodes, each in rising
+/// order of weight.
+struct Queues {
+    weight: Vec<u64>,
+    leaves: usize,
+    next_leaf: usize,
+    next_inner: usize,
+}
+
+impl Queues {
+    /// Take the lightest node left.
+    fn lightest(&mut self) -> usize {
+        let leaf = self.weight.get(self.next_leaf).filter(|_| self.next_leaf < self.leaves);
+        let inner = self.weight.get(self.next_inner);
+        let take_leaf = match (leaf, inner) {
+            (Some(leaf), Some(inner)) => leaf <= inner,
+            (leaf, _) => leaf.is_some(),
+        };
+        let next = if take_leaf { &mut self.next_leaf } else { &mut self.next_inner };
+        let node = *next;
+        *next = node.saturating_add(1);
+        node
+    }
 }
 
 /// Canonical codes for `lengths`, bit-reversed so they can be written
@@ -105,26 +120,27 @@ pub fn code_lengths(freqs: &[u32], limit: u8) -> Vec<u8> {
 pub fn codes(lengths: &[u8]) -> Vec<u16> {
     let mut count = [0u32; 16];
     for length in lengths {
-        count[usize::from(*length & 15)] += 1;
+        add(&mut count, usize::from(*length & 15), 1);
     }
-    count[0] = 0;
+    set(&mut count, 0, 0);
     let mut next = [0u32; 16];
     let mut code = 0u32;
-    for bits in 1..16 {
-        code = (code + count[bits - 1]) << 1;
-        next[bits] = code;
+    for (slot, shorter) in next.iter_mut().skip(1).zip(count) {
+        code = code.saturating_add(shorter).saturating_mul(2);
+        *slot = code;
     }
-    let mut out = vec![0u16; lengths.len()];
-    for (symbol, length) in lengths.iter().enumerate() {
-        let length = usize::from(*length & 15);
-        if length == 0 {
-            continue;
-        }
-        let value = next[length];
-        next[length] += 1;
-        out[symbol] = reverse(value, length);
-    }
-    out
+    lengths
+        .iter()
+        .map(|length| {
+            let length = usize::from(*length & 15);
+            if length == 0 {
+                return 0;
+            }
+            let value = at(&next, length);
+            add(&mut next, length, 1);
+            reverse(value, length)
+        })
+        .collect()
 }
 
 fn reverse(value: u32, bits: usize) -> u16 {

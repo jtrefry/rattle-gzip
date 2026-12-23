@@ -42,20 +42,12 @@ pub const LENGTH_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 
 
 /// Length symbol index (0 for symbol 257) for a match length of 3 to 258.
 pub fn length_symbol(length: usize) -> usize {
-    let mut index = LENGTH_BASE.len() - 1;
-    while index > 0 && usize::from(LENGTH_BASE[index]) > length {
-        index -= 1;
-    }
-    index
+    LENGTH_BASE.iter().rposition(|base| usize::from(*base) <= length).unwrap_or(0)
 }
 
 /// Distance symbol for a distance of 1 to 32768.
 pub fn distance_symbol(distance: usize) -> usize {
-    let mut index = DISTANCE_BASE.len() - 1;
-    while index > 0 && usize::from(DISTANCE_BASE[index]) > distance {
-        index -= 1;
-    }
-    index
+    DISTANCE_BASE.iter().rposition(|base| usize::from(*base) <= distance).unwrap_or(0)
 }
 
 /// Code lengths of the fixed literal and length code.
