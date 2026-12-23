@@ -8,6 +8,7 @@
 //! so a small input cannot expand without bound. Names follow `flate2`.
 
 #![dialect(Rust)]
+#![never_panics]
 
 mod crc32;
 mod deflate;
@@ -15,6 +16,7 @@ mod error;
 mod gzip;
 mod huffman;
 mod inflate;
+mod lookup;
 mod tables;
 
 pub use crc32::{crc32, Crc32};
