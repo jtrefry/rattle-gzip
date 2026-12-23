@@ -2,6 +2,8 @@
 
 gzip and raw DEFLATE compression for [Rattle](https://github.com/anthropics/rattle), written from RFC 1951 and RFC 1952. Public names follow the Rust [`flate2`](https://docs.rs/flate2) crate.
 
+**Building an app?** This is one of the parts. Start with [Rattle Web](https://github.com/jtrefry/rattle-web) for websites and web apps, or [Rattle Tiny API](https://github.com/jtrefry/rattle-tiny-api) for JSON APIs: frameworks for building with AI, where the compiler checks the work.
+
 Rattle web libraries use it to compress pages and static assets for `Content-Encoding: gzip`.
 
 ## Public API
