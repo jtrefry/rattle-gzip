@@ -39,3 +39,14 @@ rattle_binary(
         "@rattle//library/std",
     ],
 )
+
+# The program in README.md.
+rattle_binary(
+    name = "shrink",
+    root = "examples/shrink.rt",
+    srcs = ["examples/shrink.rt"],
+    deps = [
+        ":gzip",
+        "@rattle//library/std",
+    ],
+)

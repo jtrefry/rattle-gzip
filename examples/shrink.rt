@@ -1,0 +1,36 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! The program in README.md.
+
+#![dialect(Rust)]
+#![never_panics]
+
+use std::io::Write;
+
+use gzip::{compress, decompress, Compression, Deflater, Error};
+
+fn shrink() -> Result<String, Error> {
+    // A whole file. Unpacking takes a limit, so a small input cannot fill the memory.
+    let mut page = String::new();
+    for number in 0..1000 {
+        page.push_str(&format!("<li>Line {number} of the list</li>\n"));
+    }
+    let small = compress(page.as_bytes(), Compression::best());
+    let back = decompress(&small, 1024 * 1024)?;
+
+    // Messages on one connection. Each is packed with help from the ones before it.
+    let mut stream = Deflater::new(Compression::fast());
+    let first = stream.message(br#"{"player":"scout","x":12.5,"z":-3.25,"bites":0}"#);
+    let second = stream.message(br#"{"player":"scout","x":12.6,"z":-3.25,"bites":0}"#);
+
+    Ok(format!(
+        "page {} -> {} bytes, same again: {}\nmessages 47 -> {} bytes, then 47 -> {} bytes\n",
+        page.len(), small.len(), back == page.as_bytes(), first.len(), second.len(),
+    ))
+}
+
+fn main() {
+    let (Ok(text) | Err(text)) = shrink().map_err(|error| error.to_string());
+    let _ = std::io::stdout().write_all(text.as_bytes());
+}
