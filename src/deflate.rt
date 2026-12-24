@@ -101,40 +101,51 @@ fn hash(next: &[u8]) -> usize {
     (value as usize) & ((1 << HASH_BITS) - 1)
 }
 
-struct Matcher<'a> {
-    data: &'a [u8],
+/// Where each three bytes were last seen. The data itself is passed in, so it
+/// can be a whole input or the recent past of a [`Deflater`].
+struct Matcher {
+    /// The last place with each hash, counted from the start of the stream.
     head: Vec<u32>,
+    /// For each place, the one before it with the same hash. It is a ring:
+    /// `mask` turns a place into an index.
     prev: Vec<u32>,
+    mask: usize,
+    /// How much of the stream came before the data passed in.
+    base: usize,
     effort: Effort,
 }
 
-impl<'a> Matcher<'a> {
-    fn new(data: &'a [u8], level: u8) -> Matcher<'a> {
+/// The bytes of `data` from `position` on.
+fn from(data: &[u8], position: usize) -> &[u8] {
+    data.get(position..).unwrap_or(&[])
+}
+
+impl Matcher {
+    /// For one input of up to `capacity` bytes, or for a stream that holds
+    /// that many, a power of two, when `mask` is one less.
+    fn new(capacity: usize, mask: usize, level: u8) -> Matcher {
         Matcher {
-            data,
             head: vec![NO_POSITION; 1 << HASH_BITS],
-            prev: vec![NO_POSITION; data.len()],
+            prev: vec![NO_POSITION; capacity],
+            mask,
+            base: 0,
             effort: effort(level),
         }
     }
 
-    /// The bytes from `position` on.
-    fn from(&self, position: usize) -> &'a [u8] {
-        self.data.get(position..).unwrap_or(&[])
-    }
-
-    fn insert(&mut self, position: usize) {
-        let next = self.from(position);
+    fn insert(&mut self, data: &[u8], position: usize) {
+        let next = from(data, position);
         if next.len() >= MIN_MATCH {
             let key = hash(next);
-            set(&mut self.prev, position, at(&self.head, key));
-            set(&mut self.head, key, (position & 0xFFFF_FFFF) as u32);
+            let place = self.base.saturating_add(position);
+            set(&mut self.prev, place & self.mask, at(&self.head, key));
+            set(&mut self.head, key, (place & 0xFFFF_FFFF) as u32);
         }
     }
 
     /// Longest earlier match at `position`, as (length, distance), or length 0.
-    fn longest(&self, position: usize) -> (usize, usize) {
-        let next = self.from(position);
+    fn longest(&self, data: &[u8], position: usize) -> (usize, usize) {
+        let next = from(data, position);
         if next.len() < MIN_MATCH {
             return (0, 0);
         }
@@ -145,12 +156,12 @@ impl<'a> Matcher<'a> {
             if candidate == NO_POSITION {
                 break;
             }
-            let start = candidate as usize;
-            let distance = position.saturating_sub(start);
+            let place = candidate as usize;
+            let distance = self.base.saturating_add(position).saturating_sub(place);
             if distance == 0 || distance > WINDOW {
                 break;
             }
-            let earlier = self.from(start);
+            let earlier = from(data, position.saturating_sub(distance));
             // A longer match must also agree where the best one ended.
             if best.0 == 0 || earlier.get(best.0) == next.get(best.0) {
                 let length = earlier.iter().zip(next).take(most).take_while(|(a, b)| a == b).count();
@@ -161,7 +172,7 @@ impl<'a> Matcher<'a> {
                     }
                 }
             }
-            candidate = at(&self.prev, start);
+            candidate = at(&self.prev, place & self.mask);
         }
         // A 3-byte match from far back costs more bits than three literals.
         if best.0 < MIN_MATCH || (best.0 == MIN_MATCH && best.1 > TOO_FAR) {
@@ -170,27 +181,36 @@ impl<'a> Matcher<'a> {
             best
         }
     }
+
+    /// Forget everything seen.
+    fn clear(&mut self) {
+        self.base = 0;
+        self.head.fill(NO_POSITION);
+    }
 }
 
 fn tokenize(data: &[u8], level: u8) -> Vec<Token> {
-    let mut matcher = Matcher::new(data, level);
-    let mut tokens = Vec::with_capacity(data.len() / 2);
-    let mut position = 0usize;
-    // Every position before `inserted` is in the hash chains.
-    let mut inserted = 0usize;
+    tokenize_from(&mut Matcher::new(data.len(), usize::MAX, level), data, 0, &mut 0)
+}
+
+/// Tokens for `data` from `start` on. What comes before may be matched.
+/// Every position before `inserted` is in the hash chains.
+fn tokenize_from(matcher: &mut Matcher, data: &[u8], start: usize, inserted: &mut usize) -> Vec<Token> {
+    let mut tokens = Vec::with_capacity(data.len().saturating_sub(start) / 2);
+    let mut position = start;
     while let Some(byte) = data.get(position) {
-        while inserted < position {
-            matcher.insert(inserted);
-            inserted = inserted.saturating_add(1);
+        while *inserted < position {
+            matcher.insert(data, *inserted);
+            *inserted = inserted.saturating_add(1);
         }
-        let (length, distance) = matcher.longest(position);
+        let (length, distance) = matcher.longest(data, position);
         let mut matched = length >= MIN_MATCH;
         if matched && matcher.effort.lazy && length < matcher.effort.nice {
             // Lazy matching: if the next position has a longer match, send
             // this byte as a literal and take that one instead.
-            matcher.insert(position);
-            inserted = position.saturating_add(1);
-            let (next_length, _) = matcher.longest(inserted);
+            matcher.insert(data, position);
+            *inserted = position.saturating_add(1);
+            let (next_length, _) = matcher.longest(data, *inserted);
             matched = next_length <= length;
         }
         if matched {
@@ -466,18 +486,24 @@ pub fn deflate(data: &[u8], level: Compression) -> Vec<u8> {
         return writer.finish();
     }
     let tokens = tokenize(data, level.level());
+    if tokens.is_empty() {
+        writer.put(1, 1);
+        writer.put(1, 2);
+        Code::new(fixed_literal_lengths()).put(&mut writer, END_OF_BLOCK);
+        return writer.finish();
+    }
+    write_blocks(&mut writer, &tokens, data, true);
+    writer.finish()
+}
+
+/// Write `tokens`, which stand for `data`, each block in its smallest form.
+fn write_blocks(writer: &mut BitWriter, tokens: &[Token], data: &[u8], ends: bool) {
     let fixed_literals = Code::new(fixed_literal_lengths());
     let fixed_distances = Code::new(fixed_distance_lengths());
     let mut rest = data;
     let mut blocks = tokens.chunks(BLOCK_TOKENS).peekable();
-    if tokens.is_empty() {
-        writer.put(1, 1);
-        writer.put(1, 2);
-        fixed_literals.put(&mut writer, END_OF_BLOCK);
-        return writer.finish();
-    }
     while let Some(block) = blocks.next() {
-        let last = blocks.peek().is_none();
+        let last = ends && blocks.peek().is_none();
         let span: usize = block
             .iter()
             .map(|token| match *token {
@@ -505,24 +531,110 @@ pub fn deflate(data: &[u8], level: Compression) -> Vec<u8> {
         let stored_bits = chunks.saturating_mul(3 + 7 + 32).saturating_add((raw.len() as u64).saturating_mul(8)).saturating_sub(3);
 
         if stored_bits < dynamic_bits && stored_bits < fixed_bits {
-            write_stored(&mut writer, raw, last);
+            write_stored(writer, raw, last);
         } else if fixed_bits <= dynamic_bits {
             writer.put(u32::from(last), 1);
             writer.put(1, 2);
-            write_tokens(&mut writer, block, &fixed_literals, &fixed_distances);
+            write_tokens(writer, block, &fixed_literals, &fixed_distances);
         } else {
             writer.put(u32::from(last), 1);
             writer.put(2, 2);
-            header.write(&mut writer);
-            write_tokens(&mut writer, block, &Code::new(literal_lengths), &Code::new(distance_lengths));
+            header.write(writer);
+            write_tokens(writer, block, &Code::new(literal_lengths), &Code::new(distance_lengths));
         }
     }
-    writer.finish()
+}
+
+/// Most bytes a [`Deflater`] holds: the window, and as much again of input.
+const HELD: usize = 2 * WINDOW;
+
+/// Where a stream starts over, before its places outgrow 32 bits.
+const FARTHEST: usize = 1 << 31;
+
+/// Compresses a stream of messages, each with help from the ones before it.
+///
+/// Messages that repeat much of what was just sent, such as live updates,
+/// come out far smaller than they would alone. One stream takes about 450
+/// KB, so keep one for each connection and not one for each message.
+///
+/// Do not put a secret in the same stream as text that a stranger chose. The
+/// size of the output would tell the stranger when a guess is right.
+pub struct Deflater {
+    level: Compression,
+    matcher: Matcher,
+    /// The recent past, then the message being written.
+    held: Vec<u8>,
+    inserted: usize,
+}
+
+impl Deflater {
+    /// A stream with nothing in its past.
+    pub fn new(level: Compression) -> Deflater {
+        Deflater {
+            level,
+            matcher: Matcher::new(HELD, HELD - 1, level.level()),
+            held: Vec::with_capacity(HELD),
+            inserted: 0,
+        }
+    }
+
+    /// Raw DEFLATE for `message`, all of which the peer can read at once.
+    ///
+    /// It ends in an empty stored block, whose last four bytes are always
+    /// `00 00 FF FF`. The peer needs every message of the stream, in order.
+    pub fn message(&mut self, message: &[u8]) -> Vec<u8> {
+        let mut writer = BitWriter::new(message.len() / 4);
+        for piece in message.chunks(WINDOW) {
+            if self.level.level() == 0 {
+                write_stored(&mut writer, piece, false);
+                continue;
+            }
+            if self.held.len().saturating_add(piece.len()) > HELD {
+                let cut = self.held.len().saturating_sub(WINDOW);
+                self.held.drain(..cut);
+                self.matcher.base = self.matcher.base.saturating_add(cut);
+                self.inserted = self.inserted.saturating_sub(cut);
+                if self.matcher.base > FARTHEST {
+                    // Places would soon not fit. Start over, which costs one
+                    // message with no past to lean on.
+                    self.matcher.clear();
+                    self.held.clear();
+                    self.inserted = 0;
+                }
+            }
+            let start = self.held.len();
+            self.held.extend_from_slice(piece);
+            let tokens = tokenize_from(&mut self.matcher, &self.held, start, &mut self.inserted);
+            write_blocks(&mut writer, &tokens, piece, false);
+        }
+        write_stored(&mut writer, &[], false);
+        writer.finish()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_starts_over_before_places_run_out() {
+        let mut deflater = Deflater::new(Compression::fast());
+        let page: Vec<u8> = (0..20_000u32).map(|index| (index.wrapping_mul(index) >> 7 & 0xFF) as u8).collect();
+        let mut stream = Vec::new();
+        for turn in 0..8 {
+            if turn == 4 {
+                // As if two billion bytes had gone by.
+                deflater.matcher.clear();
+                deflater.matcher.base = FARTHEST - 10;
+                deflater.held.clear();
+                deflater.inserted = 0;
+            }
+            stream.extend(deflater.message(&page));
+        }
+        assert!(deflater.matcher.base < FARTHEST);
+        stream.extend([0x01, 0x00, 0x00, 0xFF, 0xFF]);
+        assert_eq!(crate::inflate(&stream, 1 << 20).unwrap(), page.repeat(8));
+    }
 
     #[test]
     fn run_lengths_use_repeat_codes() {

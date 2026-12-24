@@ -34,6 +34,12 @@ for file in "$work"/*; do
       echo "FAIL zlib could not read level $level of $(basename "$file")"
       failures=$((failures + 1))
     fi
+    "$cli" -s "$level" < "$file" > "$file.$level.gz"
+    if ! python3 -c 'import sys,zlib; sys.exit(zlib.decompressobj(-15).decompress(open(sys.argv[1],"rb").read()) != open(sys.argv[2],"rb").read())' "$file.$level.gz" "$file"; then
+      echo "FAIL zlib could not read the level $level stream of $(basename "$file")"
+      failures=$((failures + 1))
+    fi
+    "$cli" "$level" < "$file" > "$file.$level.gz"
   done
   python3 -c 'import gzip,sys; sys.stdout.buffer.write(gzip.compress(open(sys.argv[1],"rb").read(), 9, mtime=0))' "$file" > "$file.py.gz"
   if ! "$cli" -d < "$file.py.gz" | cmp -s - "$file"; then

@@ -75,6 +75,44 @@ fn long_inputs_round_trip_across_many_blocks() {
     assert_eq!(decompress(&packed, data.len()).unwrap(), data);
 }
 
+/// What a peer reads after `messages`, all from one stream.
+fn read_stream(messages: &[Vec<u8>]) -> Vec<u8> {
+    let mut stream: Vec<u8> = messages.concat();
+    // An empty last block ends it.
+    stream.extend([0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    inflate(&stream, 10_000_000).unwrap()
+}
+
+#[test]
+fn a_stream_of_messages_round_trips_at_every_level() {
+    for level in 0..=9 {
+        let mut deflater = Deflater::new(Compression::new(level));
+        let (mut sent, mut wanted) = (Vec::new(), Vec::new());
+        // Twice over, so the window slides many times.
+        for sample in samples().into_iter().chain(samples()) {
+            let packed = deflater.message(&sample);
+            assert!(packed.ends_with(&[0x00, 0x00, 0xFF, 0xFF]));
+            sent.push(packed);
+            wanted.extend(sample);
+            assert_eq!(read_stream(&sent).len(), wanted.len(), "level {level}");
+        }
+        assert_eq!(read_stream(&sent), wanted, "level {level}");
+    }
+}
+
+#[test]
+fn a_message_like_the_last_one_is_tiny() {
+    let mut deflater = Deflater::new(Compression::fast());
+    let page = noise(6_000, 5);
+    let first = deflater.message(&page).len();
+    assert!(first >= page.len());
+    for turn in 0..200u32 {
+        let mut next = page.clone();
+        next[3_000] = (turn & 0xFF) as u8;
+        assert!(deflater.message(&next).len() < 200, "turn {turn}");
+    }
+}
+
 #[test]
 fn text_compresses_and_noise_does_not_grow_much() {
     let text = page_text();
