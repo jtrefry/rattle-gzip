@@ -11,6 +11,7 @@ Rattle web libraries use it to compress pages and static assets for `Content-Enc
 - `compress(data, level)`: one gzip member, with no file name and a zero time stamp, so the same input always gives the same bytes
 - `decompress(data, limit)`: one gzip member, checking its CRC-32 and length, and refusing to produce more than `limit` bytes
 - `deflate(data, level)` and `inflate(data, limit)`: raw DEFLATE streams, with no wrapper
+- `Deflater::new(level)`, then `message(data)` for each message: a raw DEFLATE stream where every message is compressed with help from the ones before it, for live updates
 - `Compression::new(0..=9)`, `none`, `fast`, `best`, and `default` (6)
 - `crc32(data)` and `Crc32` for streaming
 - `Error`: `Truncated`, `Invalid`, `TooLarge`, or `Checksum`
@@ -49,6 +50,7 @@ Use `Compression::best()` for assets compressed once at build or startup time, a
 - Streams from zlib (dynamic and fixed blocks) and Python's `gzip`, including a file name in the header
 - Sizes held within 1% of zlib level 9, and level 1 no larger than zlib's
 - Truncation at every byte, and bit flips at every byte, never decoding to wrong data
+- Streams of messages at all ten levels, past where the window slides
 - Output limits, header and trailer checks, and RFC 1951's canonical code example
 
 `scripts/crosscheck.sh` builds `gzip_cli` and checks it against Python's zlib in both directions at every level, over text, JSON, a program binary, random bytes, zeros, and empty input.

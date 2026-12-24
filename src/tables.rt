@@ -42,12 +42,29 @@ pub const LENGTH_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 
 
 /// Length symbol index (0 for symbol 257) for a match length of 3 to 258.
 pub fn length_symbol(length: usize) -> usize {
-    LENGTH_BASE.iter().rposition(|base| usize::from(*base) <= length).unwrap_or(0)
+    if length >= MAX_MATCH {
+        return 28;
+    }
+    // Every power of two has four symbols, once lengths need extra bits.
+    let past = (length.saturating_sub(MIN_MATCH) & 0xFF) as u32;
+    if past < 8 {
+        return past as usize;
+    }
+    let power = 31u32.saturating_sub(past.leading_zeros());
+    let part = past.checked_shr(power.saturating_sub(2)).unwrap_or(0) & 3;
+    power.saturating_sub(1).saturating_mul(4).saturating_add(part) as usize
 }
 
 /// Distance symbol for a distance of 1 to 32768.
 pub fn distance_symbol(distance: usize) -> usize {
-    DISTANCE_BASE.iter().rposition(|base| usize::from(*base) <= distance).unwrap_or(0)
+    // Every power of two has two symbols.
+    let past = (distance.saturating_sub(1) & 0x7FFF) as u32;
+    if past < 2 {
+        return past as usize;
+    }
+    let power = 31u32.saturating_sub(past.leading_zeros());
+    let part = past.checked_shr(power.saturating_sub(1)).unwrap_or(0) & 1;
+    power.saturating_mul(2).saturating_add(part) as usize
 }
 
 /// Code lengths of the fixed literal and length code.
@@ -83,8 +100,13 @@ mod tests {
         assert_eq!(distance_symbol(5), 4);
         assert_eq!(distance_symbol(6), 4);
         assert_eq!(distance_symbol(32768), 29);
+        for distance in 1..=WINDOW {
+            let base = DISTANCE_BASE.iter().rposition(|base| usize::from(*base) <= distance).unwrap();
+            assert_eq!(distance_symbol(distance), base, "{distance}");
+        }
         for length in MIN_MATCH..=MAX_MATCH {
             let symbol = length_symbol(length);
+            assert_eq!(symbol, LENGTH_BASE.iter().rposition(|base| usize::from(*base) <= length).unwrap());
             let extra = usize::from(LENGTH_EXTRA[symbol]);
             let base = usize::from(LENGTH_BASE[symbol]);
             assert!(length >= base && length - base < (1 << extra) || (symbol == 28 && length == 258));

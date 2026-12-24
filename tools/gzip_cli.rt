@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 //! `gzip_cli [LEVEL]` compresses stdin to stdout as one gzip member.
-//! `gzip_cli -d` decompresses stdin, up to 1 GiB.
+//! `gzip_cli -d` decompresses stdin, up to 1 GiB. `gzip_cli -s LEVEL` writes
+//! each line of stdin as one message of a raw DEFLATE stream.
 
 #![dialect(Rust)]
 
@@ -25,6 +26,14 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    } else if argument == "-s" {
+        let level = env::args().nth(2).and_then(|level| level.parse::<u8>().ok()).unwrap_or(1);
+        let mut deflater = gzip::Deflater::new(gzip::Compression::new(level));
+        let mut out = Vec::new();
+        for line in input.split_inclusive(|byte| *byte == b'\n') {
+            out.extend(deflater.message(line));
+        }
+        out
     } else {
         let level = argument.parse::<u8>().unwrap_or(9);
         gzip::compress(&input, gzip::Compression::new(level))

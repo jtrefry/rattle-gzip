@@ -20,7 +20,7 @@ mod lookup;
 mod tables;
 
 pub use crc32::{crc32, Crc32};
-pub use deflate::{deflate, Compression};
+pub use deflate::{deflate, Compression, Deflater};
 pub use error::Error;
 pub use gzip::{compress, decompress};
 pub use inflate::inflate;
