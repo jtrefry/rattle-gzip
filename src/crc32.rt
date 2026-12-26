@@ -1,4 +1,3 @@
-// Copyright 2026 James Trefry
 // SPDX-License-Identifier: MIT
 
 //! CRC-32 (IEEE 802.3, reflected, polynomial 0xEDB88320), as gzip uses it.

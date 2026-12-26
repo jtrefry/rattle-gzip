@@ -1,5 +1,4 @@
 #!/bin/bash
-# Copyright 2026 James Trefry
 # SPDX-License-Identifier: MIT
 #
 # Check gzip_cli against Python's zlib in both directions, at every level,

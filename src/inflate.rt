@@ -1,4 +1,3 @@
-// Copyright 2026 James Trefry
 // SPDX-License-Identifier: MIT
 
 //! DEFLATE decoder (RFC 1951) with an output limit.
